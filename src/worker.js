@@ -435,9 +435,37 @@ export class SchoolDO extends DurableObject {
 
       // 아래는 관리자만
       if (!admin) return fail(403, "denied", "관리자만 할 수 있습니다.");
+      if (path === "/attendance" && (method === "GET" || method === "POST")) {
+        // Keep personnel records out of /state, public links and WebSocket broadcasts.
+        const marks = this.kvGet("attendance") || [];
+        if (method === "GET") return json({marks});
+        const {pid,date,kind} = body;
+        const today = new Date(Date.now()+32400000).toISOString().slice(0,10);
+        if (!people.has(pid) || typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)
+            || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10)!==date
+            || date>today || !["부재","결근",""].includes(kind))
+          return fail(400,"bad","교사와 날짜, 부재 구분을 확인하세요.");
+        if(kind && (school.subs||[]).some(x=>x.date===date&&x.to===pid))
+          return fail(409,"busy","이 교사의 보결 배정을 먼저 변경하세요.");
+        const next = marks.filter(m=>m.pid!==pid || m.date!==date);
+        if(kind) next.push({pid,date,kind});
+        this.kvSet("attendance",next);
+        return json({marks:next});
+      }
       if (path === "/school" && method === "PUT") {
         const doc = this.cleanSchool(body.doc);
         if (!doc) return fail(400, "bad", "학교 설정 자료가 올바르지 않습니다.");
+        if (doc.subs!=null && !Array.isArray(doc.subs)) return fail(400,"bad","보결 자료를 확인하세요.");
+        const off = new Set((this.kvGet("attendance")||[]).map(m=>m.date+"|"+m.pid));
+        const used = new Set();
+        for(const sub of doc.subs||[]){
+          if(!sub || typeof sub!=="object") return fail(400,"bad","보결 자료를 확인하세요.");
+          if(sub.kind!=="보강") continue;
+          const key=[sub.date,sub.p,sub.to].join("|");
+          if(off.has(sub.date+"|"+sub.to)) return fail(409,"busy","하루 전체 부재 교사입니다. 다른 교사를 선택하세요.");
+          if(!sub.to || sub.pid===sub.to || used.has(key)) return fail(409,"busy","같은 교시의 보결이 중복되거나 담당 교사가 잘못되었습니다.");
+          used.add(key);
+        }
         this.kvSet("school", doc);
         this.broadcast({ t: "school", school: doc });
         await this.register(sidH);
