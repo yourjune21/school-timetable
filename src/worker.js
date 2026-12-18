@@ -83,6 +83,7 @@ export default {
     if (!m || !SID_RE.test(m[1])) return fail(404, "not_found", "잘못된 주소입니다.");
     const sid = m[1];
     const headers = new Headers(req.headers);
+    if(req.headers.get("origin")&&req.headers.get("origin")!==url.origin)return fail(403,"origin","접근할 수 없습니다.");
     headers.set("x-tt-sid", sid);
     headers.set("x-tt-ip", req.headers.get("cf-connecting-ip") || "local");
     headers.set("x-tt-allow-new", env.ALLOW_NEW_SCHOOL === "false" ? "0" : "1");
@@ -113,7 +114,7 @@ export class SchoolDO extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
-    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+
   }
 
   /* ───── 저장소 ───── */
@@ -143,28 +144,172 @@ export class SchoolDO extends DurableObject {
     const h = await sha(`${salt}|${cleanCode(code)}`);
     this.sql.exec("INSERT INTO locks (pid, salt, h) VALUES (?, ?, ?) ON CONFLICT(pid) DO UPDATE SET salt=excluded.salt, h=excluded.h", pid, salt, h);
     this.sql.exec("DELETE FROM sessions WHERE pid=?", pid); // 예전 코드로 들어온 기기는 모두 끊김
-    return h;
+    this.broadcast();return h;
   }
-  newSession(pid, lh) {
-    const token = rand(24);
-    this.sql.exec("INSERT INTO sessions (token, pid, lh, at) VALUES (?, ?, ?, ?)", token, pid, lh, Date.now());
+  policy() {
+    return {mode:"personal",idle:60,locked:false,teacherAll:true,instructorAll:false,
+      teacherRooms:true,instructorRooms:true,teacherExcel:false,ownStats:true,
+      disabled:[],devices:[],links:[],...this.kvGet("access")};
+  }
+  logAccess(pid,device,event="로그인"){
+    const now=Date.now(), rows=(this.kvGet("accessLog")||[]).filter(x=>x.at>now-90*86400000);
+    if(pid) rows.unshift({pid,device,event,at:now});
+    this.kvSet("accessLog",rows.slice(0,4000));
+    return rows;
+  }
+  newSession(pid,lh,days=0,device="관리",key=""){
+    const token=rand(24), now=Date.now();
+    this.sql.exec("DELETE FROM sessions WHERE at < ?",now-30*86400000);
+    this.sql.exec("INSERT INTO sessions (token,pid,lh,at) VALUES (?,?,?,?)",token,pid,lh,now);
+    this.kvSet("auth:"+token,{until:now+([1,7,30].includes(days)?days:1)*86400000,last:now,key});
+    this.sql.exec("DELETE FROM kv WHERE k LIKE 'auth:%' AND substr(k,6) NOT IN (SELECT token FROM sessions)");
+    this.logAccess(pid,device);
     return token;
   }
-  granted(req) {
-    const toks = String(req.headers.get("x-tt-tokens") || "").split(/[\s,]+/).filter((t) => /^[0-9a-f]{48}$/.test(t)).slice(0, 6);
-    const pids = new Set();
-    for (const t of toks) {
-      const r = this.sql.exec("SELECT s.pid FROM sessions s JOIN locks l ON l.pid = s.pid AND l.h = s.lh WHERE s.token=?", t).toArray()[0];
-      if (r) pids.add(r.pid);
+  identity(token, touch=false){
+    if(!/^[a-f0-9]{48}$/.test(token||""))return null;
+    const r=this.sql.exec("SELECT s.pid FROM sessions s JOIN locks l ON l.pid=s.pid AND l.h=s.lh WHERE s.token=?",token).toArray()[0];
+    if(!r)return null;
+    const session=this.kvGet("auth:"+token), p=this.policy(), now=Date.now();
+    if(!session||session.until<=now||(p.idle&&now-session.last>=p.idle*60000))return null;
+    if(r.pid!==ADMIN){
+      if(p.locked||p.disabled.includes(r.pid)||!this.kvGet("school").people.some(x=>x.id===r.pid))return null;
+      if(p.mode==="device"&&!p.devices.some(d=>d.pid===r.pid&&d.key===session.key&&d.ok))return null;
     }
-    return pids;
+    if(touch){session.last=now;this.kvSet("auth:"+token,session)}
+    return r.pid;
   }
-  broadcast(msg) {
-    const s = JSON.stringify(msg);
-    for (const ws of this.ctx.getWebSockets()) { try { ws.send(s); } catch (e) {} }
+  granted(req){
+    const pid=this.identity(req.headers.get("x-tt-tokens"));
+    return new Set(pid?[pid]:[]);
   }
-
-  /* ───── 시도 제한: 한 사람 15분에 8번, 한 곳(IP) 1시간에 100번 ───── */
+  broadcast(msg){
+    // Sockets only invalidate a view. The authorized snapshot is fetched over HTTP.
+    for(const ws of this.ctx.getWebSockets()){
+      try{
+        const token=ws.deserializeAttachment()?.token;
+        if(!this.identity(token))ws.close(4001,"login required");
+        else if(msg)ws.send('{"t":"refresh"}');
+      }catch{try{ws.close(4001,"login required")}catch{}}
+    }
+  }
+  snapshot(school,pid){
+    let slots=this.allSlots(),book=this.kvGet("book")||{};
+    if(pid===ADMIN)return {school,slots,book};
+    const p=this.policy(), person=school.people.find(x=>x.id===pid);
+    const instructor=person.role==="instructor", all=instructor?p.instructorAll:p.teacherAll;
+    const rooms=instructor?p.instructorRooms:p.teacherRooms;
+    for(const key of ["archives","codes","admin","adminCode","admincode","password","access","attendance","logs","changes","backup"])delete school[key];
+    school.subs=(school.subs||[]).filter(x=>x.pid===pid||x.to===pid).map(({id,date,cls,s,p,pid,to,kind})=>({id,date,cls,s,p,pid,to,kind}));
+    if(!all){
+      slots=slots[pid]?{[pid]:slots[pid]}:{};
+      school.people=[person];
+      school.assign=(school.assign||[]).filter(x=>x.pid===pid);
+      school.blocks=(school.blocks||[]).filter(x=>x.members?.some(m=>m.pid===pid)).map(x=>({...x,members:x.members.filter(m=>m.pid===pid)}));
+      for(const r of Object.values(book))for(const [k,v] of Object.entries(r))if(v.by!==pid)r[k]={t:"예약됨",cls:v.cls,by:"reserved"};
+    }else school.people=school.people.map(x=>x.id===pid?x:{id:x.id,name:x.name,role:x.role,cls:x.cls,title:x.title,teach:x.teach,subject:x.subject,subjects:x.subjects});
+    if(!rooms){
+      school.rooms=[];school.bookRooms=[];book={};
+      for(const row of Object.values(slots))for(const v of Object.values(row.e))v.r="";
+      for(const b of school.blocks||[])for(const m of b.members||[]){delete m.room;delete m.r;}
+    }
+    school.readAccess={excel:!instructor&&p.teacherExcel,stats:!instructor&&p.ownStats,all,rooms};
+    return {school,slots,book};
+  }
+  async password(value,salt=rand(16)){
+    const enc=new TextEncoder();
+    const k=await crypto.subtle.importKey("raw",enc.encode(value),"PBKDF2",false,["deriveBits"]);
+    const hash=hex(await crypto.subtle.deriveBits({name:"PBKDF2",salt:enc.encode(salt),iterations:100000,hash:"SHA-256"},k,256));
+    return {salt,hash};
+  }
+  async readClass(body,ip){
+    const p=this.policy(),sc=this.kvGet("school"), now=new Date(Date.now()+32400000).toISOString().slice(0,10);
+    const link=body.key&&p.links.find(x=>x.key===body.key);
+    const deny=()=>fail(403,"closed","공개되지 않았거나 만료된 시간표입니다.");
+    if(p.locked||(!link&&(!["open","common"].includes(p.mode)||body.key)))return deny();
+    if(link&&((link.start&&now<link.start)||(link.end&&now>link.end)||(link.final&&!sc.finalized)))return deny();
+    const secret=link?link.secret:p.mode==="common"?p.secret:null;
+    if(!link&&p.mode==="common"&&!secret)return deny();
+    const rev=p.rev;
+    if(secret){
+      const k="guest:"+ip;
+      if(this.blocked([k]))return fail(429,"wait","잠시 후 다시 시도하세요.");
+      if(!body.password)return json({password:true});
+      if((await this.password(String(body.password),secret.salt)).hash!==secret.hash){
+        this.addFail(k,5,600000);return fail(403,"password","비밀번호를 확인하세요.");
+      }
+      if(this.policy().rev!==rev||JSON.stringify(this.kvGet("school"))!==JSON.stringify(sc))return deny();
+    }
+    const cls=link?link.cls:body.cls;
+    const classes=sc.classCounts.flatMap((n,i)=>Array.from({length:Math.min(100,Number(n))},(_,j)=>(i+1)+"-"+(j+1)));
+    if(!cls&&!link)return json({classes});
+    if(!classes.includes(cls))return deny();
+    const entries=[];
+    const add=(day,period,subject,pid,title)=>entries.push({day,period,subject:title||sc.subjects.find(x=>x.id===subject)?.name||subject||"수업",teacher:link?.names?sc.people.find(x=>x.id===pid)?.name||"":""});
+    for(const [pid,row] of Object.entries(this.allSlots()))for(const [k,v] of Object.entries(row.e)){
+      const [c,d,h]=k.split("|");if(c===cls)add(+d,+h,v.s,pid);
+    }
+    for(const b of sc.blocks||[])if(b.link!==false&&b.lc!==false&&b.classes?.includes(cls))for(const k of b.times||[]){
+      const [d,h]=String(k).split("|");add(+d,+h,b.s,null,b.name);
+    }
+    return json({name:sc.name,cls,entries});
+  }
+  async manage(req,body,school){
+    const p=this.policy(),people=school.people.map(({id,name,role,cls})=>({id,name,role,cls}));
+    const {op,pid,key}=body;
+    const bad=()=>fail(400,"bad","항목과 비밀번호 길이를 확인하세요.");
+    const valid=people.some(x=>x.id===pid);
+    if(req.method==="POST"){
+      if(body.rev!==(p.rev||0))return fail(409,"changed","보안 설정이 변경됐습니다. 닫고 다시 열어 주세요.");
+      if(op==="save"){
+        if(!["personal","device","open","common"].includes(body.mode)||![0,30,60,120].includes(body.idle))return bad();
+        for(const k of ["locked","teacherAll","teacherRooms","instructorAll","instructorRooms","teacherExcel","ownStats"])p[k]=!!body[k];
+        p.mode=body.mode;p.idle=body.idle;
+        if(body.password){
+          if(body.password.length<8||body.password.length>128)return bad();
+          p.secret=await this.password(body.password);
+        }
+        if(p.mode==="common"&&!p.secret)return bad();
+        if(p.mode!=="common")delete p.secret;
+      }else if(op==="share"){
+        const [g,n]=String(body.cls).split("-").map(Number);
+        if(!(g>0&&n>0&&n<=school.classCounts[g-1])||body.cls!==g+"-"+n||body.start&&body.end&&body.start>body.end)return bad();
+        if(body.password&&(body.password.length<6||body.password.length>128))return bad();
+        p.links=p.links.filter(x=>x.cls!==body.cls);
+        p.links.push({cls:body.cls,key:rand(24),names:!!body.names,final:!!body.final,start:body.start||"",end:body.end||"",secret:body.password?await this.password(body.password):null});
+      }else if(op==="unshare")p.links=p.links.filter(x=>x.key!==key);
+      else if(op==="approve"||op==="forget"){
+        const d=p.devices.find(x=>x.id===key);
+        if(!d)return bad();
+        if(op==="approve")d.ok=true;
+        else {
+          p.devices=p.devices.filter(x=>x!==d);
+          this.sql.exec("DELETE FROM sessions WHERE pid=?",d.pid);
+        }
+      }else if(op==="all")this.sql.exec("DELETE FROM sessions");
+      else if(op==="rotate"){
+        const codes={};
+        for(const person of people){
+          const code=rand(6).toUpperCase();await this.setLock(person.id,code);codes[person.id]=code;
+        }
+        this.kvSet("codes",codes);p.devices=[];
+      }else if(valid&&["revoke","block","allow"].includes(op)){
+        this.sql.exec("DELETE FROM sessions WHERE pid=?",pid);
+        if(op==="block"){p.disabled=[...new Set([...p.disabled,pid])];p.devices=p.devices.filter(x=>x.pid!==pid)}
+        if(op==="allow")p.disabled=p.disabled.filter(x=>x!==pid);
+      }else return bad();
+      if(!this.granted(req).has(ADMIN)&&op!=="all")return fail(403,"denied","다시 로그인하세요.");
+      if((this.policy().rev||0)!==body.rev)return fail(409,"changed","다시 열어 주세요.");
+      if(op==="save"&&(p.locked||(p.mode==="device"&&this.policy().mode!=="device")))
+        this.sql.exec("DELETE FROM sessions WHERE pid<>?",ADMIN);
+      p.rev=Date.now();
+      this.kvSet("access",p);this.broadcast(true);
+      this.logAccess(ADMIN,"관리",op);
+    }
+    const {secret,links,devices,...settings}=p;
+    return json({...settings,rev:p.rev||0,people,links:links.map(({secret,...x})=>({...x,password:!!secret})),devices:devices.map(({key,...d})=>d),logs:this.logAccess().slice(0,4000)});
+  }
+  /* 로그인 시도 제한 */
   blocked(keys) {
     const now = Date.now();
     for (const k of keys) {
@@ -265,16 +410,16 @@ export class SchoolDO extends DurableObject {
     const sidH = req.headers.get("x-tt-sid") || "";
     if (sidH === REGISTRY) return this.regFetch(req, path);
     try {
-      if (path === "/ws") {
-        if (req.headers.get("upgrade") !== "websocket") return fail(426, "upgrade", "WebSocket 연결이 필요합니다.");
-        const pair = new WebSocketPair();
-        this.ctx.acceptWebSocket(pair[1]);
-        return new Response(null, { status: 101, webSocket: pair[0] });
-      }
-      if (path === "/state" && method === "GET") {
-        if (!this.exists()) return json({ school: null, slots: {} });
-        this.ctx.waitUntil(this.register(sidH)); // 예전에 만든 학교도 처음 열릴 때 검색 목록에 올라감
-        return json({ school: this.kvGet("school"), slots: this.allSlots(), book: this.kvGet("book") || {} });
+      if(path==="/ws"){
+        if(!this.exists()||req.headers.get("upgrade")!=="websocket")return fail(403,"auth","인증이 필요합니다.");
+        const id=req.headers.get("sec-websocket-protocol")||"";
+        if(!/^[0-9a-f]{40}$/.test(id))return fail(401,"auth","인증이 필요합니다.");
+        const ticket=this.kvGet("ticket:"+id);
+        this.sql.exec("DELETE FROM kv WHERE k=?","ticket:"+id);
+        if(!ticket||ticket.until<Date.now()||!this.identity(ticket.token))return fail(401,"auth","다시 인증하세요.");
+        const pair=new WebSocketPair();
+        this.ctx.acceptWebSocket(pair[1]);pair[1].serializeAttachment({token:ticket.token});
+        return new Response(null,{status:101,webSocket:pair[0],headers:{"Sec-WebSocket-Protocol":id}});
       }
       const body = method === "GET" ? {} : await req.json().catch(() => ({}));
       const ip = req.headers.get("x-tt-ip") || "local";
@@ -317,34 +462,71 @@ export class SchoolDO extends DurableObject {
 
       if (!this.exists()) return fail(404, "no_school", "학교를 찾지 못했습니다.");
 
-      if (path === "/login" && method === "POST") {
-        const pid = String(body.pid || "");
-        if (!PID_RE.test(pid)) return fail(400, "bad", "잘못된 요청입니다.");
-        const keys = [`p:${pid}`, `ip:${ip}`];
-        const wait = this.blocked(keys);
-        if (wait) return fail(429, "wait", `인증코드를 여러 번 틀려 잠시 막았습니다. ${Math.ceil(wait / 60)}분 뒤에 다시 해 주세요.`, { wait });
-        const lock = this.sql.exec("SELECT salt, h FROM locks WHERE pid=?", pid).toArray()[0];
-        const h = lock ? await sha(`${lock.salt}|${cleanCode(body.code)}`) : "";
-        if (!lock || h !== lock.h) {
-          this.addFail(`p:${pid}`, 8, 15 * 60 * 1000);
-          this.addFail(`ip:${ip}`, 100, 60 * 60 * 1000); // 학교는 여러 선생님이 같은 IP를 씀
-          return json({ ok: false });
+
+      if(path==="/entry"){
+        const p=this.policy();
+        return json({mode:p.locked?"personal":p.mode,locked:p.locked});
+      }
+      if(path==="/read"&&method==="POST")return await this.readClass(body,ip);
+      if(path==="/login"&&method==="POST"){
+        const code=cleanCode(body.code);
+        const matches=Object.entries(this.kvGet("codes")||{}).filter(([,v])=>v===code);
+        const pid=String(body.pid||(matches.length===1?matches[0][0]:""));
+        const keys=["gate:"+ip+":"+String(body.client||"").slice(0,48),...(pid?["p:"+pid]:[])];
+        if(this.blocked([...keys,"all:"+ip]))return fail(429,"wait","인증 실패가 반복되었습니다. 10분 후 다시 시도하세요.");
+        const lock=PID_RE.test(pid)&&this.sql.exec("SELECT salt,h FROM locks WHERE pid=?",pid).toArray()[0];
+        if(!lock||await sha(lock.salt+"|"+code)!==lock.h){
+          this.addFail("all:"+ip,30,600000);for(const k of keys)this.addFail(k,5,600000);
+          return json({ok:false});
         }
-        this.sql.exec("DELETE FROM fails WHERE k=?", `p:${pid}`);
-        this.sql.exec("DELETE FROM sessions WHERE at < ?", Date.now() - 400 * 86400000);
-        return json({ ok: true, token: this.newSession(pid, lock.h) });
+        const p=this.policy(),device=String(body.device||"웹").slice(0,45);
+        let key="";
+        if(pid!==ADMIN){
+          if(p.locked||p.disabled.includes(pid)||!this.kvGet("school").people.some(x=>x.id===pid))
+            return fail(403,"blocked","현재 열람할 수 없습니다. 관리자에게 문의하세요.");
+          if(p.mode==="device"){
+            if(!/^[a-f0-9]{48}$/.test(body.key||""))return fail(403,"device","기기 등록이 필요합니다.");
+            key=body.key;
+            let d=p.devices.find(x=>x.pid===pid&&x.key===key);
+            if(!d){
+              if(p.devices.filter(x=>x.pid===pid).length>=12)return fail(403,"devices","관리자에게 기존 기기 정리를 요청하세요.");
+              d={key,id:rand(12),pid,device,at:Date.now(),ok:false};
+              p.devices.push(d);p.rev=Date.now();this.kvSet("access",p);
+            }
+            if(!d.ok)return fail(403,"pending","기기 승인 대기 중 · "+d.id.slice(-6)+" · 승인 후 다시 로그인하세요.");
+          }
+        }
+        for(const k of keys)this.sql.exec("DELETE FROM fails WHERE k=?",k);
+        return json({ok:true,pid,token:this.newSession(pid,lock.h,body.days,device,key)});
       }
       if (path === "/logout" && method === "POST") {
-        this.sql.exec("DELETE FROM sessions WHERE token=?", String(body.token || ""));
+        this.sql.exec("DELETE FROM sessions WHERE token=?", String(body.token || ""));this.broadcast();
         return json({ ok: true });
       }
       const me = this.granted(req);
       const admin = me.has(ADMIN);
-      if (path === "/check" && method === "GET") return json({ pids: [...me] });
+      const actor=[...me][0],policy=this.policy(),token=req.headers.get("x-tt-tokens");
+      if(path==="/check")return json({pids:[...me],idle:policy.idle});
+      if(!actor)return fail(401,"auth","다시 로그인하세요.");
+      if(path==="/touch"&&method==="POST"){this.identity(token,true);return json({idle:policy.idle})}
+      if(path==="/ticket"&&method==="POST"){
+        const id=rand(20);
+        this.sql.exec("DELETE FROM kv WHERE k LIKE 'ticket:%' AND json_extract(v,'$.until') < ?",Date.now());
+        this.kvSet("ticket:"+id,{token,until:Date.now()+30000});
+        return json({id});
+      }
 
       const school = this.kvGet("school");
       const people = new Set((school.people || []).map((p) => p.id));
 
+      if(path==="/state"&&method==="GET"){
+        this.ctx.waitUntil(this.register(sidH));
+        return json(this.snapshot(school,actor));
+      }
+      if(path==="/security"&&admin)return await this.manage(req,body,school);
+      const instructor=school.people.find(x=>x.id===actor)?.role==="instructor";
+      if(!admin&&["/book","/me-room"].includes(path)&&!(instructor?policy.instructorRooms:policy.teacherRooms))return fail(403,"denied","특별실 권한이 없습니다.");
+      if(!admin&&path==="/take"&&!(instructor?policy.instructorAll:policy.teacherAll))return fail(403,"denied","관리자에게 요청하세요.");
       const slotMatch = path.match(/^\/slots\/([A-Za-z0-9_-]{1,40})$/);
       if (slotMatch && method === "PUT") {
         const pid = slotMatch[1];
@@ -466,6 +648,8 @@ export class SchoolDO extends DurableObject {
           if(!sub.to || sub.pid===sub.to || used.has(key)) return fail(409,"busy","같은 교시의 보결이 중복되거나 담당 교사가 잘못되었습니다.");
           used.add(key);
         }
+        for(const prev of school.people)if(!doc.people.some(x=>x.id===prev.id))this.sql.exec("DELETE FROM sessions WHERE pid=?",prev.id);
+        if(doc.year!==school.year||doc.term!==school.term){policy.links=[];policy.rev=Date.now();this.kvSet("access",policy)}
         this.kvSet("school", doc);
         this.broadcast({ t: "school", school: doc });
         await this.register(sidH);
@@ -476,6 +660,7 @@ export class SchoolDO extends DurableObject {
         const code = cleanCode(body.code);
         if (!(pid === ADMIN || (PID_RE.test(pid) && people.has(pid)))) return fail(400, "bad", "없는 선생님입니다.");
         if (code.length < (pid === ADMIN ? 6 : 4)) return fail(400, "bad", pid === ADMIN ? "관리자 코드는 6자 이상입니다." : "코드가 너무 짧습니다.");
+        if(Object.entries(this.kvGet("codes")||{}).some(([id,v])=>id!==pid&&v===code)||(pid!==ADMIN&&code===this.kvGet("admincode")))return fail(400,"duplicate","이미 사용 중인 코드입니다.");
         const h = await this.setLock(pid, code);
         if (pid === ADMIN) { this.kvSet("admincode", code); return json({ ok: true, token: this.newSession(ADMIN, h) }); }
         const codes = this.kvGet("codes") || {};
@@ -519,11 +704,11 @@ export class SchoolDO extends DurableObject {
       }
       return fail(404, "not_found", "잘못된 주소입니다.");
     } catch (e) {
-      return fail(500, "server", "서버 오류: " + (e && e.message ? e.message : String(e)));
+      return fail(500,"server","처리하지 못했습니다. 다시 시도하세요.");
     }
   }
 
-  webSocketMessage(ws, msg) { if (msg === "ping") ws.send("pong"); }
+  webSocketMessage(ws, msg) { if(!this.identity(ws.deserializeAttachment()?.token))ws.close(4001,"expired");else if(msg==="ping")ws.send("pong"); }
   webSocketClose(ws, code) { try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
   webSocketError() {}
 }
